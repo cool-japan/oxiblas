@@ -3,6 +3,9 @@
 //! 🤖 Generated with [SplitRS](https://github.com/cool-japan/splitrs)
 
 use super::row_order::{SortedRow, merge_scaled_rows};
+use super::spmm::spmm_sparse_impl;
+#[cfg(feature = "parallel")]
+use super::spmm::spmm_sparse_par_impl;
 use super::types::*;
 use crate::csc::CscMatrix;
 use crate::csr::CsrMatrix;
@@ -179,48 +182,7 @@ pub fn spmm<T: Scalar + Clone + Field + bytemuck::Zeroable>(
 ///
 /// Both inputs and output are in CSR format.
 pub fn spmm_sparse<T: Scalar + Clone + Field>(a: &CsrMatrix<T>, b: &CsrMatrix<T>) -> CsrMatrix<T> {
-    assert_eq!(a.ncols(), b.nrows(), "Inner dimensions must match");
-    let m = a.nrows();
-    let n = b.ncols();
-    let mut row_ptrs = Vec::with_capacity(m + 1);
-    let mut col_indices = Vec::new();
-    let mut values = Vec::new();
-    row_ptrs.push(0);
-    let mut workspace = vec![T::zero(); n];
-    let mut col_flags = vec![false; n];
-    for i in 0..m {
-        for j in 0..n {
-            workspace[j] = T::zero();
-            col_flags[j] = false;
-        }
-        let a_start = a.row_ptrs()[i];
-        let a_end = a.row_ptrs()[i + 1];
-        for a_idx in a_start..a_end {
-            let k = a.col_indices()[a_idx];
-            let a_val = a.values()[a_idx].clone();
-            let b_start = b.row_ptrs()[k];
-            let b_end = b.row_ptrs()[k + 1];
-            for b_idx in b_start..b_end {
-                let j = b.col_indices()[b_idx];
-                let b_val = b.values()[b_idx].clone();
-                workspace[j] = workspace[j].clone() + a_val.clone() * b_val;
-                col_flags[j] = true;
-            }
-        }
-        for j in 0..n {
-            if col_flags[j] && Scalar::abs(workspace[j].clone()) > T::epsilon() {
-                col_indices.push(j);
-                values.push(workspace[j].clone());
-            }
-        }
-        row_ptrs.push(values.len());
-    }
-    // SAFETY: `row_ptrs` starts at 0 and gets the running `values.len()`
-    // pushed once per row, so it has `m + 1` non-decreasing entries ending at
-    // nnz; `col_indices` and `values` are only pushed together, so their
-    // lengths match; every pushed column is the loop index `j` of `0..n`,
-    // strictly increasing within a row, so it is `< n` and never repeats.
-    unsafe { CsrMatrix::new_unchecked(m, n, row_ptrs, col_indices, values) }
+    spmm_sparse_impl(a, b)
 }
 /// Sparse matrix addition: C = alpha * A + beta * B
 ///
@@ -1120,61 +1082,7 @@ pub fn spmm_sparse_par<T>(a: &CsrMatrix<T>, b: &CsrMatrix<T>) -> CsrMatrix<T>
 where
     T: Scalar + Clone + Field + Send + Sync,
 {
-    use rayon::prelude::*;
-    assert_eq!(a.ncols(), b.nrows(), "Inner dimensions must match");
-    let m = a.nrows();
-    let n = b.ncols();
-    const PAR_THRESHOLD: usize = 100;
-    if m < PAR_THRESHOLD {
-        return spmm_sparse(a, b);
-    }
-    let row_results: Vec<(Vec<usize>, Vec<T>)> = (0..m)
-        .into_par_iter()
-        .map(|i| {
-            let mut workspace = vec![T::zero(); n];
-            let mut col_flags = vec![false; n];
-            let a_start = a.row_ptrs()[i];
-            let a_end = a.row_ptrs()[i + 1];
-            for a_idx in a_start..a_end {
-                let k = a.col_indices()[a_idx];
-                let a_val = a.values()[a_idx].clone();
-                let b_start = b.row_ptrs()[k];
-                let b_end = b.row_ptrs()[k + 1];
-                for b_idx in b_start..b_end {
-                    let j = b.col_indices()[b_idx];
-                    let b_val = b.values()[b_idx].clone();
-                    workspace[j] = workspace[j].clone() + a_val.clone() * b_val;
-                    col_flags[j] = true;
-                }
-            }
-            let mut row_cols = Vec::new();
-            let mut row_vals = Vec::new();
-            for j in 0..n {
-                if col_flags[j] && Scalar::abs(workspace[j].clone()) > T::epsilon() {
-                    row_cols.push(j);
-                    row_vals.push(workspace[j].clone());
-                }
-            }
-            (row_cols, row_vals)
-        })
-        .collect();
-    let mut row_ptrs = Vec::with_capacity(m + 1);
-    let mut col_indices = Vec::new();
-    let mut values = Vec::new();
-    row_ptrs.push(0);
-    for (row_cols, row_vals) in row_results {
-        col_indices.extend(row_cols);
-        values.extend(row_vals);
-        row_ptrs.push(values.len());
-    }
-    // SAFETY: `row_results` holds exactly one `(row_cols, row_vals)` pair per
-    // row (`(0..m)` mapped and collected in order), so `row_ptrs` gets 0 plus
-    // `m` running `values.len()` values: `m + 1` non-decreasing entries ending
-    // at nnz. Each pair was built by pushing column and value together, so
-    // `col_indices` and `values` stay equal in length, and every column is a
-    // loop index `j` of `0..n`, strictly increasing within a row, so it is
-    // `< n` and never repeats.
-    unsafe { CsrMatrix::new_unchecked(m, n, row_ptrs, col_indices, values) }
+    spmm_sparse_par_impl(a, b)
 }
 /// Automatic sparse matrix-matrix multiply dispatch.
 ///
